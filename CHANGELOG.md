@@ -56,7 +56,10 @@ See `docs/audit-2026-10.md` for the full audit.
 - Cursor caps indicator no longer flickers on CAPS chords (arrows, DELETE, BREAK)
 - ESP left in passive receive or transparent mode by another program (e.g.
   BridgeZX on the Next): "+IPD" arrived without data and every OPEN timed
-  out; bring-up now resets CIPMODE and CIPRECVMODE
+  out. Startup and `!INIT` restore active receive and normal transmission.
+  If firmware rejects the transmission-mode write while multiplexing is
+  enabled, initialization continues only after the ESP confirms normal mode.
+  A failed mode check identifies the command on screen.
 - Long multi-line replies (~1 KB, e.g. ftp.gnu.org CWD) could overrun the
   UART FIFO and desynchronise the session; the UART is drained while parsing
   and a half-open frame is resynchronised before the next command

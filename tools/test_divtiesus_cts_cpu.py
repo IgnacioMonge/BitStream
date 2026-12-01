@@ -191,6 +191,20 @@ def test_mode_replies(cpu):
             assert modem.waits < 10, 'available replies must not cost ten fixed frames'
         if label == 'mode rejected' or label == 'mode silence' or label == 'URC contains OK':
             assert RECV_CMD not in modem.commands, label
+    # Legacy ESP-AT rejects CIPMODE writes with CIPMUX=1, including writes of 0.
+    query = b'AT+CIPMODE?'
+    for reply, expected in (
+        (b'+CIPMODE:0\r\nOK\r\n', 1),
+        (b'+CIPMODE:1\r\nOK\r\n', 0),
+        (b'+CIPMODE:0\r\nERROR\r\n', 0),
+        (b'+CIPMODE:0\r\n', 0),
+        (b'OK\r\n', 0),
+        (b'echo +CIPMODE:0\r\nOK\r\n', 0),
+    ):
+        replies = {MODE_CMD: (b'ERROR\r\n', 0), query: (reply, 0)}
+        _, configured, modem = exercise(cpu, replies=replies)
+        assert configured == expected, (reply, configured, modem.commands)
+        assert modem.commands == [CTS_CMD, MODE_CMD, query] + ([RECV_CMD] if expected else [])
     for options in ({'cancel': True}, {'tx_failed': True}):
         _, configured, _ = exercise(cpu, **options)
         assert configured == 0, options

@@ -202,7 +202,7 @@ static uint8_t check_wifi_connection(void)
 
 // Each command consumes its own terminal reply before the next one is sent.
 // ERROR is distinct from silence: old firmware lacks CIPRECVMODE.
-static uint8_t esp_mode_command(const char *cmd) __z88dk_fastcall
+static uint8_t esp_mode_command(const char *cmd, const char *expected) __z88dk_callee
 {
     uint16_t start;
 
@@ -214,7 +214,8 @@ static uint8_t esp_mode_command(const char *cmd) __z88dk_fastcall
     while ((uint16_t)(FRAME_CLOCK - start) < FRAMES_1S) {
         if (uart_tx_failed || key_break_down()) return 0;
         if (try_read_line()) {
-            if (strcmp(rx_line, S_OK) == 0) return 1;
+            if (strcmp(rx_line, S_OK) == 0) return expected == NULL;
+            if (expected && strcmp(rx_line, expected) == 0) expected = NULL;
             if (strcmp(rx_line, S_ERROR) == 0) return 2;
             if (strcmp(rx_line, "FAIL") == 0) return 0;
         } else HALT();
@@ -224,15 +225,28 @@ static uint8_t esp_mode_command(const char *cmd) __z88dk_fastcall
 
 static uint8_t esp_reset_modes(void)
 {
+    uint8_t result;
+
 #ifdef DIVMMC_UART
     // The one-byte RX latch needs ESP CTS during SD and screen pauses.
-    if (esp_mode_command("AT+UART_CUR=115200,8,1,0,2\r\n") != 1) {
+    if (esp_mode_command("AT+UART_CUR=115200,8,1,0,2\r\n", NULL) != 1) {
         fail("Cannot enable UART CTS");
         return 0;
     }
 #endif
-    if (esp_mode_command(S_AT_MODES) != 1 || !esp_mode_command(S_AT_RECV)) {
-        fail("Cannot set ESP modes");
+    result = esp_mode_command(S_AT_MODES, NULL);
+    if (result == 2) {
+        // Older firmware rejects CIPMODE writes while multiplexing is enabled.
+        if (esp_mode_command("AT+CIPMODE?\r\n", "+CIPMODE:0") != 1) {
+            fail("Cannot verify CIPMODE=0");
+            return 0;
+        }
+    } else if (result != 1) {
+        fail("CIPMODE=0 failed");
+        return 0;
+    }
+    if (!esp_mode_command(S_AT_RECV, NULL)) {
+        fail("CIPRECVMODE=0 failed");
         return 0;
     }
     return 1;
