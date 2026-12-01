@@ -9,15 +9,18 @@
 #include "banner_logo.h"
 
 extern void draw_badge_dither(uint8_t count) __z88dk_fastcall;
+extern void banner_unpack(const uint8_t *src) __z88dk_fastcall;
 static void draw_banner(void)
 {
     uint8_t row;
+    /* Startup and !CLS run outside transfers, so the file buffer is scratch. */
+    banner_unpack(banner_logo);
     clear_line(0, ATTR_BANNER);
     clear_line(1, ATTR_BANNER);
     for (row = 0; row < BANNER_LOGO_ROWS; ++row) {
         uint8_t y = row + BANNER_LOGO_Y;
         memcpy((void *)(0x4000 + ((uint16_t)(y & 7) << 8) + ((uint16_t)(y >> 3) << 5)),
-               banner_logo[row], BANNER_LOGO_BYTES);
+               file_buffer + (uint16_t)row * BANNER_LOGO_BYTES, BANNER_LOGO_BYTES);
     }
     // Align the white/cyan boundary to ULA attribute cells.
     memset((void *)(0x5800 + BANNER_LOGO_ZX_COL), PAPER_BLACK | INK_CYAN | BRIGHT, BANNER_LOGO_ZX_CELLS);
@@ -158,9 +161,6 @@ static void run_command(char *cmd) __z88dk_fastcall
     set_input_busy(0);
 }
 
-// ~4 minutes at 50fps = 12000 frames
-#define KEEPALIVE_INTERVAL 12000
-
 #ifndef BITSTREAM_SPECTRANEXT
 extern void frame_clock_init(void);
 #endif
@@ -171,7 +171,6 @@ extern void next_platform_init(void);
 void main(void)
 {
     uint8_t c;
-    uint16_t idle_frames = 0;
 
 #ifdef BITSTREAM_NEXT
     next_platform_init();   // 28 MHz (asm/next_uart.asm)
@@ -220,13 +219,7 @@ void main(void)
 
         check_connection_alive();
 
-        if (connection_state >= STATE_FTP_CONNECTED) {
-            idle_frames++;
-            if (idle_frames >= KEEPALIVE_INTERVAL) {
-                idle_frames = 0;
-                quick_noop_check(FRAMES_NOOP_QUICK_TIMEOUT);
-            }
-        }
+        ftp_keepalive();
 
         {
             // Cursor shows CAPS LOCK xor a *clean* shift. The raw sample must
@@ -256,7 +249,6 @@ void main(void)
 
 
         if (input_ss_poll()) {                  // SYMBOL+CAPS line editing
-            idle_frames = 0;
             ui_flush_dirty();
             continue;
         }
@@ -266,8 +258,6 @@ void main(void)
         ui_flush_dirty();
 
         if (c == 0) continue;
-
-        idle_frames = 0;
 
         if (c == KEY_UP) {
             history_nav_and_redraw(1);
@@ -286,9 +276,8 @@ void main(void)
         }
         else if (c == KEY_ENTER) {
             if (line_len > 0) {
-                static char cmd_copy[LINE_BUFFER_SIZE];
-                memcpy(cmd_copy, line_buffer, line_len + 1);
-                run_command(cmd_copy);
+                memcpy(temp_input, line_buffer, line_len + 1);
+                run_command(temp_input);
             }
         }
         else if (c >= 32 && c <= 126) {

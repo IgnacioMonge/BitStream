@@ -359,6 +359,157 @@ def test_download_close(cpu):
     print(f'PASS {cpu.variant}: GET close/final-reply failure removes partial without commit')
 
 
+def test_binary_mode(cpu):
+    for code in (0, 1, 2, 200, 421, 500):
+        mocks = UI_MOCKS + f'''mock_yes:
+    ld hl, 1
+    ret
+mock_type:
+    ld hl, 4
+    add hl, sp
+    ld e, (hl)
+    inc hl
+    ld d, (hl)
+    ex de, hl
+    ld de, 0x5340
+copy_type:
+    ld a, (hl)
+    ld (de), a
+    inc hl
+    inc de
+    or a
+    jr nz, copy_type
+    ld hl, {code}
+    ret
+mock_download:
+    ld a, (0x5014)
+    inc a
+    ld (0x5014), a
+    ld hl, 1
+    ret
+mock_lost:
+    ld a, (0x5015)
+    inc a
+    ld (0x5015), a
+    ret
+'''
+        patches = dict(UI_PATCHES, _ensure_logged_in='mock_yes',
+                       _ftp_cmd_reply='mock_type', _download_file_core='mock_download',
+                       _connection_lost='mock_lost', _main_print='mock_ret')
+        def setup(mem):
+            mem[cpu.sym['_fs_available']] = 1
+            mem[cpu.sym['_connection_state']] = 3
+            mem[0x5300:0x5306] = b'X.TXT\0'
+        mem = cpu.run('    ld hl, 0x5300\n    call _cmd_get\n', mocks, patches, setup)
+        assert cstr(mem, 0x5340) == b'TYPE I', 'GET must negotiate binary mode first'
+        assert mem[0x5014] == (code == 200), 'no download after an unconfirmed TYPE I'
+        assert mem[0x5015] == (code in (2, 421)), 'preserve confirmed connection loss'
+        assert mem[cpu.sym['_g_user_cancel']] == (code == 1)
+        if code not in (2, 421):
+            assert mem[cpu.sym['_connection_state']] == 3, 'a rejected TYPE I must leave LIST usable'
+    print(f'PASS {cpu.variant}: TYPE I acceptance, rejection, timeout, cancellation and loss')
+
+
+def test_size_reply(cpu):
+    for code, text, known, size in ((213, b'213 0', 1, 0),
+                                    (213, b'213 12345', 1, 12345),
+                                    (213, b'213 missing', 0, 0),
+                                    (500, b'500 no SIZE', 0, 0),
+                                    (0, b'', 0, 0)):
+        mocks = UI_MOCKS + f'''mock_size_reply:
+    ld hl, 0x5340
+    ld (_reply_text), hl
+    ld hl, {code}
+    ret
+'''
+        def setup(mem):
+            mem[cpu.sym['_download_size_known']] = 1
+            mem[0x5300:0x5306] = b'X.TXT\0'
+            mem[0x5340:0x5341 + len(text)] = text + b'\0'
+        body = call_stack('_download_request_size', (0x5300,))
+        body += f'    ld ({RESULT}), hl\n    ld ({RESULT + 6}), de\n'
+        mem = cpu.run(body, mocks, {'_ftp_cmd_reply': 'mock_size_reply'}, setup)
+        assert word(mem, RESULT) | word(mem, RESULT + 6) << 16 == size
+        assert mem[cpu.sym['_download_size_known']] == known
+    print(f'PASS {cpu.variant}: SIZE zero is known; unavailable/malformed SIZE resets knowledge')
+
+
+def test_size_integrity(cpu):
+    for known, size, data_bytes, success in ((0, 0, 1, 1), (1, 0, 0, 1),
+                                             (1, 0, 1, 0), (1, 1, 1, 1), (1, 2, 1, 0)):
+        mocks = UI_MOCKS + FS_MOCKS + f'''mock_size:
+    ld hl, {size}
+    ld de, 0
+    ret
+mock_final:
+    ld hl, 226
+    ret
+mock_read:
+    ld a, (0x5015)
+    or a
+    jr nz, read_done
+    ld a, 1
+    ld (0x5015), a
+    ld hl, 4
+    add hl, sp
+    ld e, (hl)
+    inc hl
+    ld d, (hl)
+    ld a, 'X'
+    ld (de), a
+    ld hl, {data_bytes}
+    ret
+read_done:
+    ld hl, 65535
+    ret
+'''
+        patches = transfer_patches(cpu)
+        patches.update(_download_request_size='mock_size', _fs_commit='mock_commit',
+                       _ftp_transfer_end='mock_final', _ftp_xfer_read='mock_read',
+                       _fs_write='mock_yes')
+        def setup(mem):
+            mem[0x5300:0x5306] = b'X.TXT\0'
+            mem[0x5014] = 1
+            mem[cpu.sym['_download_size_known']] = known
+        body = call_stack('_download_file_core', (0x5300, 0x5300, 1, 1, 0x5340))
+        mem = cpu.run(body + f'    ld ({RESULT}), hl\n', mocks, patches, setup)
+        assert mem[RESULT] == success, (known, size, data_bytes)
+        assert mem[0x5013] == success, 'commit requires the known size, including zero, to match'
+        assert mem[0x5012] == 1 - success, 'remove a size mismatch'
+    print(f'PASS {cpu.variant}: known-empty integrity, known nonzero size and unavailable SIZE')
+
+
+def test_fs_read(cpu):
+    if cpu.variant not in ('divTiesus', 'Next'):
+        return
+    for error, count, expected in ((0, 0, 0), (0, 127, 127), (1, 55, 65535)):
+        mocks = f'''mock_read_rst:
+    ld (0x5010), a
+    ld (0x5011), ix
+    ld (0x5013), bc
+    pop hl
+    ld a, (hl)
+    inc hl
+    push hl
+    ld (0x5015), a
+    ld bc, {count}
+    ld a, {error}
+    rrca
+    ret
+'''
+        cpu.sym['firmware_rst'] = 8
+        try:
+            body = call_stack('_fs_read', (7, 0x5300, 256))
+            mem = cpu.run(body + f'    ld ({RESULT}), hl\n', mocks,
+                          {'firmware_rst': 'mock_read_rst'})
+        finally:
+            del cpu.sym['firmware_rst']
+        assert word(mem, RESULT) == expected, 'F_READ failure must differ from EOF'
+        assert mem[0x5010] == 7 and mem[0x5015] == 0x9D
+        assert word(mem, 0x5011) == 0x5300 and word(mem, 0x5013) == 256
+    print(f'PASS {cpu.variant}: F_READ marshaling, EOF, count and error status')
+
+
 def test_recv(cpu):
     # Raw Z80 F: Z=0x40, N=0x02. C reports errors; idle Z ignores stale BC events.
     cases = ((0x40, 4, 0, 0), (0x41, 4, 65535, 0), (0x02, 4, 3, 1),
@@ -411,6 +562,10 @@ def main():
         test_final_reply(cpu)
         test_close(cpu)
         test_download_close(cpu)
+        test_binary_mode(cpu)
+        test_size_reply(cpu)
+        test_size_integrity(cpu)
+        test_fs_read(cpu)
         if variant in ('divTiesus', 'Next'):
             test_spool(cpu)
         if variant == 'Spectranext':

@@ -406,6 +406,59 @@ probe_fixture_end:
     assert mem[pending] == 0, 'genuine next-command reply was consumed'
 
 
+def test_multiline_listing(cpu):
+    # The opening line is parsed before the footer, listing and completion arrive.
+    payload = b'ALL LIST DATA\r\n'
+    for prelim in (125, 150):
+        for final in (226, 250, 426):
+            for empty in (False, True):
+                first = ipd(0, f'{prelim}-Opening listing\r\n'.encode())
+                footer = f'{prelim} Ready\r\n'.encode()
+                complete = f'{final} Complete\r\n'.encode()
+                rest = (ipd(0, footer + complete) if empty else
+                        ipd(0, footer) + ipd(1, payload) + ipd(0, complete))
+                rest += b'1,CLOSED\r\n'
+                delivery, fixture = inject(rest, 'multiline_bytes')
+                body = call_stack('_ftp_xfer_read', (OUTPUT, 256))
+                body += f'    ld hl, (_ml_code)\n    ld ({RESULT+8}), hl\n'
+                body += delivery + 'read_listing:\n' + call_stack('_ftp_xfer_read', (OUTPUT, 256))
+                body += f"""    bit 7, h
+    jr nz, listing_ended
+    ld de, ({RESULT+10})
+    add hl, de
+    ld ({RESULT+10}), hl
+    jr read_listing
+listing_ended:
+    ld ({RESULT+12}), hl
+    call _ftp_transfer_end
+    ld ({RESULT}), hl
+    jp multiline_done
+""" + fixture + 'multiline_done:\n'
+                mem = run(cpu, body, first)
+                assert word(mem, RESULT+8) == prelim, 'fixture must enter a multiline reply'
+                assert word(mem, RESULT+10) == (0 if empty else len(payload)), 'listing bytes lost'
+                assert word(mem, RESULT+12) == (65534 if final == 426 else 65535)
+                assert word(mem, RESULT) == final, f'lost {prelim} footer: final={final}, empty={empty}'
+                assert word(mem, cpu.sym['_ml_code']) == 0, 'multiline reply was not completed'
+                if not empty:
+                    assert mem[OUTPUT:OUTPUT+len(payload)] == payload
+    print(f'PASS {cpu.variant}: split 125/150, empty/nonempty LIST, 226/250 and genuine 426')
+
+
+def test_control_line_order(cpu):
+    stream = ipd(0, b'150-Opening\r\n150 Ready\r\n226 Complete\r\n')
+    body = '    call _net_poll\n    call _net_poll\n'
+    for index in range(3):
+        body += f'    call _net_ctrl_line\n    call _reply_code\n    ld ({RESULT+6+index*2}), hl\n'
+    mem = run(cpu, body, stream)
+    assert [word(mem, RESULT+6+index*2) for index in range(3)] == [0, 150, 226], 'control lines reordered or overwritten'
+    # AT waits must still reach their event past queued FTP replies.
+    body = call_stack('_esp_wait_ev', (1, 10)) + f'    ld ({RESULT}), hl\n'
+    mem = run(cpu, body, stream + b'OK\r\n')
+    assert mem[RESULT] == 1, 'pending FTP reply blocked the AT event'
+    print(f'PASS {cpu.variant}: control-line order, background polling and AT progress')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--probe-late-final', action='store_true', help='run only the bounded late-250 next-command probe')
@@ -420,6 +473,8 @@ def main():
             for abort in (None, -2, -3):
                 test_late_final_before_next_command(cpu, args.expect_closed_wait, abort)
             continue
+        test_control_line_order(cpu)
+        test_multiline_listing(cpu)
         test_closed(cpu, args.expect_closed_wait)
         test_open_and_failed_close(cpu)
         test_fragmented_final(cpu, args.expect_closed_wait)

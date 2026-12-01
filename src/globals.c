@@ -172,7 +172,7 @@ static char tx_buffer[TX_BUFFER_SIZE];
 static char ftp_cmd_buffer[128];
 
 // File write buffer - 512 bytes for efficient SD writes
-static uint8_t file_buffer[512];
+uint8_t file_buffer[512];
 static uint16_t file_buf_pos;
 
 // ============================================================================
@@ -244,6 +244,7 @@ static char history[HISTORY_SIZE][HISTORY_LEN];
 static uint8_t hist_head;
 static uint8_t hist_count;
 static int8_t hist_pos = -1;
+/* History draft while editing; command snapshot while input/history are idle. */
 static char temp_input[LINE_BUFFER_SIZE];
 
 static void history_add(const char *cmd, uint8_t len)

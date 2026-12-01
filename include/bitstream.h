@@ -82,8 +82,8 @@
 #define FRAMES_5S       (5 * FRAMES_1S)
 #define FRAMES_8S       (8 * FRAMES_1S)
 #define FRAMES_10S      (10 * FRAMES_1S)
-#define FRAMES_LIST_PAUSE_RISKY      (90 * FRAMES_1S)
-#define FRAMES_NOOP_QUICK_TIMEOUT    (1 * FRAMES_1S)
+#define FRAMES_KEEPALIVE (30 * FRAMES_1S)
+#define FRAME_CLOCK (*(volatile uint16_t *)0x5C78)
 
 // --- HALT MACRO ---
 #define HALT() do { __asm__("ei"); __asm__("halt"); } while(0)

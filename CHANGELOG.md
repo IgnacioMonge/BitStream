@@ -10,6 +10,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 See `docs/audit-2026-10.md` for the full audit.
 
 ### Fixed
+- GET requires the server to accept binary mode before creating a local file.
+  An explicit zero-byte SIZE is checked even if the transfer returns data.
+- LS and !SEARCH match names before shortening them for display. Asterisks
+  work in filename patterns such as `*.tap`, and plain text still matches
+  anywhere in the name, ignoring ASCII case.
+- A failed compiler invocation now makes `make build` fail and prints the
+  compiler log.
+- divMMC/divTiesus enables ESP CTS flow control at 115200 baud on startup and
+  `!INIT`, preventing the one-byte receiver from losing data and final FTP
+  replies during storage or screen pauses; rejected CTS setup stops initialization
+- ESP control replies are consumed in order instead of overwriting unread
+  lines; split multiline `125/150` replies no longer hide a valid `226/250`
+  completion and falsely fail a complete listing or download
+- FTP keepalives run every 30 seconds of command inactivity using the Spectrum
+  frame clock, including while typing or paging a completed local listing;
+  a missing NOOP reply alone no longer forces a disconnect after paging
+- Spooled listings report an incomplete result if the temporary file cannot
+  be reopened or read. Paging preserves the final FTP reply or timeout.
 - Memory corruption when server text with bytes >= 0x80 (UTF-8 paths) reached
   the BPE expander; expansion is now bounded and server text is folded to ASCII
 - Downloads are verified against `SIZE` when available and require a final
@@ -42,21 +60,31 @@ See `docs/audit-2026-10.md` for the full audit.
 - Long multi-line replies (~1 KB, e.g. ftp.gnu.org CWD) could overrun the
   UART FIFO and desynchronise the session; the UART is drained while parsing
   and a half-open frame is resynchronised before the next command
-- Long listings no longer stall in the pager: divMMC/Next builds receive the
-  listing into a free temporary filename before paging it, preserving existing
-  `BSLIST.TMP` files and refusing the operation when all duplicate names are used
+- divMMC/Next builds page listings from a temporary file when storage is
+  available. They preserve existing `BSLIST.TMP` files and report an error
+  when all alternate filenames are taken. If storage is unavailable or the
+  temporary file cannot be created, the client streams the listing directly.
 - Static variables were not zeroed at startup (BSS trimmed from the TAP and
   not cleared by the CRT): a warm load inherited stale state
 - BPE builds recover original sources after an interrupted build and retain
   their backup across target cleanup
 
 ### Changed
+- ESP startup and `!INIT` advance as soon as the modem confirms each receive
+  mode. Older firmware may report that `CIPRECVMODE` is unsupported.
+- Listing filters reject entries by type and size before processing the
+  filename. A LIST record can span up to 383 bytes including its metadata.
+  Larger records are skipped and the listing is marked incomplete.
+- The command editor reuses the 80-byte history draft buffer on Enter.
 - The application uses SpecTalkZX's `bow` font for all 64-column text, input
   and double-height status labels; the solid progress-bar glyph is retained
 - The top banner uses a lowercase `bitstreamzx` logo with the bold pixel
   lettering of BridgeZX, `zx` in cyan and 14-pixel glyphs; a blank scanline
   separates it from the white rule. Version, FTP description and transport
-  text are removed from the header; the 64-column text font is retained
+  text are removed from the header; the 64-column text font is retained.
+  The 322-byte bitmap occupies 180 bytes of compressed data. Decoding it
+  into the existing transfer buffer on startup and `!CLS` saves 96 linked
+  bytes including the decoder and call site on all four targets.
 - Bounded string copies use callee stack cleanup, saving 63 T-states per call
   and reducing TAP and resident code by 87 bytes on divTiesus/Next and 84 bytes
   on AY/Spectranext
@@ -88,6 +116,12 @@ See `docs/audit-2026-10.md` for the full audit.
   listing-status formatting
 
 ### Added
+- `tools/test_divtiesus_cts_cpu.py` exercises linked initialization and FTP
+  completion with a baud-paced one-byte UART, storage pauses, inherited CTS
+  settings, and rejected setup; this models the CPLD rather than physical timing
+- `tools/test_listing_cpu.py` checks keepalives, frame-clock wrap, pagination,
+  long filenames and wildcards across input chunks, and incomplete listings
+  after a storage or FTP error.
 - `tools/test_font_cpu.py` verifies the linked `bow` font in normal text, paired
   lines, input and double-height status labels on all four variants
 - `assets/banner_logo.txt` is the editable logo artwork; `tools/banner_logo.py`
@@ -107,7 +141,8 @@ See `docs/audit-2026-10.md` for the full audit.
   variants for FTP completion, temporary-file collisions, close failures, and
   Spectranext polling flags, with simulated firmware/transport responses
 - `tools/test_net_close_cpu.py` and `tools/test_optimization_cpu.py`: CPU
-  regressions and measurements for completed ESP transfers, delayed replies after
+  regressions and measurements for control-line ordering, split multiline LIST
+  replies, completed ESP transfers, delayed replies after
   close/cancellation/errors, size formatting, bounded-copy output and ABI,
   platform-specific ring-reader linkage, and CRT initialization, including BSS,
   stack and frame-clock checks

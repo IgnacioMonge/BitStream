@@ -97,7 +97,7 @@ static uint8_t fs_open_read(const char *name) __z88dk_fastcall
     return esx_open_mode(name, 0x01);       // FA_READ
 }
 
-static uint16_t fs_read(uint8_t h, void *buf, uint16_t len)
+static int16_t fs_read(uint8_t h, void *buf, uint16_t len)
 {
     esx_handle = h;
     esx_buffer = buf;
@@ -117,7 +117,7 @@ static uint16_t fs_read(uint8_t h, void *buf, uint16_t len)
         ld l, c
         jr esx_read_done
     esx_read_fail:
-        ld hl, 0
+        ld hl, -1
     esx_read_done:
         pop ix
     __endasm;

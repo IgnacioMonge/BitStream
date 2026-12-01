@@ -11,7 +11,8 @@
 
 static const char S_SIZE_FAIL[] = "Size mismatch";
 
-static uint8_t quick_noop_check(uint16_t max_frames) __z88dk_fastcall;
+static void ftp_keepalive(void);
+static uint16_t ftp_last_command_frame;
 
 static uint16_t ml_code;            // multi-line reply in progress ("ddd-")
 static char *reply_text;            // text of the last reply returned
@@ -82,6 +83,7 @@ static uint8_t ftp_command(const char *cmd) __z88dk_fastcall
 
     net_ctrl_discard();             // stale lines must not answer this command
     ml_code = 0;
+    ftp_last_command_frame = FRAME_CLOCK;
     return net_ctrl_send(ftp_cmd_buffer, len + 2);
 }
 
@@ -548,8 +550,6 @@ login_success:
     current_attr = ATTR_LOCAL;
     main_print("Logged in!");
 
-    ftp_cmd_reply("TYPE I", 100);
-
     main_puts("Getting PWD: ");
     if (pwd_core(1)) {
         uint8_t path_len = strlen(ftp_path);
@@ -690,6 +690,32 @@ static uint8_t str_contains(const char *haystack, const char *needle)
     return 0;
 }
 
+static uint8_t filename_matches(const char *name, const char *pattern)
+{
+    const char *star = NULL;
+    const char *retry = NULL;
+    char h, n;
+
+    if (!strchr(pattern, '*')) return str_contains(name, pattern);
+    while (*name) {
+        if (*pattern == '*') {
+            star = ++pattern;
+            retry = name;
+            continue;
+        }
+        h = *name;
+        n = *pattern;
+        if (h >= 'a' && h <= 'z') h -= 32;
+        if (n >= 'a' && n <= 'z') n -= 32;
+        if (h == n) { name++; pattern++; continue; }
+        if (!star) return 0;
+        pattern = star;
+        name = ++retry;
+    }
+    while (*pattern == '*') pattern++;
+    return !*pattern;
+}
+
 // ============================================================================
 // FILE SYSTEM HELPERS (8.3 COMPLIANCE & COLLISION)
 // ============================================================================
@@ -775,13 +801,16 @@ static uint8_t ensure_unique_filename(char *dst) __z88dk_fastcall
 // DOWNLOAD
 // ============================================================================
 
-// SIZE -> bytes, 0 if unknown
+static uint8_t download_size_known;
+
+// SIZE -> bytes; the separate flag keeps a known empty file distinguishable.
 static uint32_t download_request_size(const char *remote)
 {
     uint32_t file_size = 0;
     char *ps;
     char *p = tx_buffer;
 
+    download_size_known = 0;
     p = str_append(p, "SIZE ");
     p = str_append(p, remote);
 
@@ -789,6 +818,8 @@ static uint32_t download_request_size(const char *remote)
 
     ps = reply_text + 3;
     while (*ps == ' ') ps++;
+    if (*ps < '0' || *ps > '9') return 0;
+    download_size_known = 1;
     while (*ps >= '0' && *ps <= '9') {
         file_size = file_size * 10 + (*ps - '0');
         ps++;
@@ -891,7 +922,7 @@ static uint8_t download_file_core(const char *remote, const char *local, uint8_t
         code = ftp_transfer_end();
         if (!err) {
             if (ftp_transfer_failed(code)) err = "";
-            else if (file_size && received != file_size) err = S_SIZE_FAIL;
+            else if (download_size_known && received != file_size) err = S_SIZE_FAIL;
         }
     } else if (!err) {
         ftp_transfer_abort(n);
@@ -934,11 +965,11 @@ static uint8_t download_file_core(const char *remote, const char *local, uint8_t
 // LIST PARSING
 // ============================================================================
 
-static uint8_t list_parse_line(const char *line_buf,
+static uint8_t list_parse_line(char *line_buf,
                                 uint8_t type_mode, uint32_t min_size, const char *pattern,
                                 char *type_out, uint8_t *is_dir, uint32_t *size, char *name_out)
 {
-    char *p = (char*)line_buf;
+    char *p = line_buf;
     uint8_t col;
 
     while (*p == ' ') p++;
@@ -951,6 +982,8 @@ static uint8_t list_parse_line(const char *line_buf,
     char type = *p;
     *type_out = type;
     *is_dir = (type == 'd' || type == 'l');
+    if (type_mode == 1 && !*is_dir) return 0;
+    if (type_mode == 2 && *is_dir) return 0;
 
     while (*p && *p != ' ') p++; while (*p == ' ') p++; if (*p == 0) return 0;
 
@@ -960,6 +993,7 @@ static uint8_t list_parse_line(const char *line_buf,
 
     *size = 0;
     while (*p >= '0' && *p <= '9') { *size = *size * 10 + (*p - '0'); p++; }
+    if (min_size > 0 && *size < min_size) return 0;
 
     while (*p && *p != ' ') p++; while (*p == ' ') p++; if (*p == 0) return 0;
 
@@ -967,17 +1001,13 @@ static uint8_t list_parse_line(const char *line_buf,
         while (*p && *p != ' ') p++; while (*p == ' ') p++; if (*p == 0) return 0;
     }
 
-    st_copy_n(name_out, p, 41);
-
     {
-        char *end = name_out + strlen(name_out) - 1;
-        while (end >= name_out && (*end == '\r' || *end == '\n' || *end == ' ')) {
-            *end = 0;
-            end--;
-        }
+        char *end = p + strlen(p);
+        while (end > p && (end[-1] == '\r' || end[-1] == '\n' || end[-1] == ' ')) *--end = 0;
     }
-
-    utf8_to_ascii(name_out);
+    utf8_to_ascii(p);
+    if (pattern[0] && !filename_matches(p, pattern)) return 0;
+    st_copy_n(name_out, p, 41);
 
     if (strlen(name_out) > 38) {
         name_out[37] = '.';
@@ -985,30 +1015,25 @@ static uint8_t list_parse_line(const char *line_buf,
         name_out[39] = 0;
     }
 
-    if (type_mode == 1 && !*is_dir) return 0;
-    if (type_mode == 2 && *is_dir) return 0;
-    if (min_size > 0 && *size < min_size) return 0;
-    if (pattern[0] && !str_contains(name_out, pattern)) return 0;
-
     return 1;
 }
 
 // ============================================================================
 // UNIFIED LIST/SEARCH COMMAND
 // ============================================================================
-// Data is read in chunks into file_buffer[0..255]; the line under assembly
-// lives in file_buffer[256..383] (file_buffer is idle during LIST), which
-// keeps 128 bytes off the stack.
+// Reuse the download buffer: 128-byte chunks leave 384 bytes for one line,
+// enough for a 255-byte name plus a usual Unix header. Longer rows are rejected.
 
-#define LIST_CHUNK  256
+#define LIST_CHUNK  128
 #define LIST_LINE   (file_buffer + LIST_CHUNK)
-#define LIST_LINE_MAX 127
+#define LIST_LINE_MAX (sizeof(file_buffer) - LIST_CHUNK - 1)
 
-static uint8_t list_line_pos;
+static uint16_t list_line_pos;
+static uint8_t list_truncated;
 static uint8_t list_page_lines;
 static uint16_t list_matches;
 static uint8_t list_header_printed;
-static uint8_t list_pause_risky;
+static uint8_t list_local;
 
 // Emit one assembled LIST line. Returns 0 if the user stopped the listing.
 static uint8_t list_emit(uint8_t type_mode, uint32_t min_size, const char *pattern)
@@ -1019,9 +1044,10 @@ static uint8_t list_emit(uint8_t type_mode, uint32_t min_size, const char *patte
     char type;
     char size_str[16];
 
+    if (list_line_pos > LIST_LINE_MAX) { list_truncated = 1; return 1; }
     LIST_LINE[list_line_pos] = 0;
     if (list_line_pos <= 10) return 1;
-    if (!list_parse_line((const char *)LIST_LINE, type_mode, min_size, pattern,
+    if (!list_parse_line((char *)LIST_LINE, type_mode, min_size, pattern,
                          &type, &is_dir, &size, name)) return 1;
 
     if (!list_header_printed) {
@@ -1052,7 +1078,6 @@ static uint8_t list_emit(uint8_t type_mode, uint32_t min_size, const char *patte
     if (list_page_lines >= LINES_PER_PAGE) {
         uint8_t saved_attr = current_attr;
         uint8_t saved_line = main_line;
-        uint16_t idle_frames = 0;
 
         current_attr = ATTR_RESPONSE;
         main_puts("-- More? BREAK=stop --");
@@ -1060,6 +1085,7 @@ static uint8_t list_emit(uint8_t type_mode, uint32_t min_size, const char *patte
         while (1) {
             HALT();
             net_poll();
+            if (list_local) ftp_keepalive();
             if (key_break_down()) {
                 clear_line(saved_line, ATTR_MAIN_BG);
                 main_line = saved_line;
@@ -1067,8 +1093,6 @@ static uint8_t list_emit(uint8_t type_mode, uint32_t min_size, const char *patte
                 return 0;
             }
             if (key_scan() != 0) break;
-            if (idle_frames < 65535) idle_frames++;
-            if (idle_frames >= FRAMES_LIST_PAUSE_RISKY) list_pause_risky = 1;
         }
         clear_line(saved_line, ATTR_MAIN_BG);
         main_line = saved_line;
@@ -1089,19 +1113,19 @@ static uint8_t list_feed(const uint8_t *b, int16_t n, uint8_t type_mode,
         if (c == '\n') {
             if (!list_emit(type_mode, min_size, pattern)) return 0;
             list_line_pos = 0;
-        } else if (c >= 32 && list_line_pos < LIST_LINE_MAX) {
-            LIST_LINE[list_line_pos++] = c;
+        } else if (c >= 32) {
+            if (list_line_pos < LIST_LINE_MAX) LIST_LINE[list_line_pos++] = c;
+            else list_line_pos = LIST_LINE_MAX + 1;
         }
     }
     return 1;
 }
 
 #ifdef HW_UART
-// The ESP pushes data with no flow control: while the pager waits for a key
-// the UART overflows and the +IPD framing is lost (long listings stalled
-// after a few pages on hardware). The listing is therefore received into a
-// temporary file first and paged from there. Spectranext sockets have TCP
-// backpressure and the AY UART is RTS-gated: both stream directly.
+// Receive before paging so reading a page cannot stall a live FTP transfer.
+// divTiesus CTS protects SD pauses; Next also needs this spool to avoid UART
+// overruns. Spectranext sockets have TCP backpressure and the AY UART is
+// RTS-gated: both stream directly.
 static char list_tmp[13];
 
 // 1: spool complete (data connection closed, final reply not read yet);
@@ -1158,6 +1182,7 @@ static void cmd_list_core(const char *a1, const char *a2, const char *a3)
     uint8_t i;
     uint8_t stopped = 0;
     uint8_t failed = 0;
+    uint16_t list_code = 0;
     char pattern[32];
     uint8_t type_mode = 0;
     uint32_t min_size = 0;
@@ -1193,31 +1218,35 @@ static void cmd_list_core(const char *a1, const char *a2, const char *a3)
     main_print(tx_buffer);
 
     list_line_pos = 0;
+    list_truncated = 0;
     list_page_lines = 0;
     list_matches = 0;
     list_header_printed = 0;
-    list_pause_risky = 0;
+    list_local = 0;
 
 #ifdef HW_UART
     {
         uint8_t r = list_spool();
         if (r == 1) {
             uint8_t handle;
-            uint16_t code = ftp_transfer_end();
+            list_code = ftp_transfer_end();
 
-            failed = ftp_transfer_failed(code);
+            failed = ftp_transfer_failed(list_code);
+            list_local = 1;
             handle = fs_open_read(list_tmp);
             if (handle != FS_BAD) {
-                uint16_t got;
-                while ((got = fs_read(handle, file_buffer, LIST_CHUNK)) != 0) {
-                    if (!list_feed(file_buffer, (int16_t)got, type_mode, min_size, pattern)) {
+                int16_t got;
+                while ((got = fs_read(handle, file_buffer, LIST_CHUNK)) > 0) {
+                    if (!list_feed(file_buffer, got, type_mode, min_size, pattern)) {
                         stopped = 1;
                         break;
                     }
                 }
+                if (got < 0) { fail("Read error"); failed = 1; }
                 if (!fs_close(handle)) { fail("Close failed"); failed = 1; }
-                if (!stopped && list_line_pos) list_emit(type_mode, min_size, pattern);
+                if (!stopped && got == 0 && list_line_pos) list_emit(type_mode, min_size, pattern);
             } else {
+                fail("Cannot reopen listing");
                 failed = 1;
             }
             fs_remove(list_tmp);
@@ -1262,20 +1291,28 @@ static void cmd_list_core(const char *a1, const char *a2, const char *a3)
 #ifdef HW_UART
 list_done:
 #endif
+    if (list_truncated) { fail("Listing line too long"); failed = 1; }
     current_attr = failed ? ATTR_ERROR : ATTR_RESPONSE;
     {
         char *p = tx_buffer;
         p = char_append(p, '(');
         p = u16_to_dec(p, list_matches);
         p = str_append(p, pattern[0] ? " matches" : " items");
-        if (failed) p = str_append(p, ", incomplete");
+        if (failed) {
+            p = str_append(p, ", incomplete");
+            if (list_local && !stopped && list_code != 226 && list_code != 250) {
+                p = str_append(p, ": ");
+                if (!list_code) p = str_append(p, "final reply timeout");
+                else if (list_code == FTP_CANCEL) p = str_append(p, S_CANCEL);
+                else if (list_code == FTP_LOST) p = str_append(p, S_NO_CONN);
+                else { p = str_append(p, "FTP "); p = u16_to_dec(p, list_code); }
+            }
+        }
         p = char_append(p, ')');
     }
     main_print(tx_buffer);
 
-    if (list_pause_risky && !stopped && connection_state >= STATE_FTP_CONNECTED) {
-        if (!quick_noop_check(FRAMES_NOOP_QUICK_TIMEOUT)) connection_lost();
-    }
+    ftp_keepalive();
 }
 
 static void cmd_get(char *args) __z88dk_fastcall
@@ -1320,6 +1357,15 @@ static void cmd_get(char *args) __z88dk_fastcall
         return;
     }
 
+    {
+        uint16_t code = ftp_cmd_reply("TYPE I", 100);
+        if (code != 200) {
+            if (code == FTP_CANCEL) g_user_cancel = 1;
+            report_reply(code, "TYPE I");
+            return;
+        }
+    }
+
     for (i = 0; i < argc; i++) {
         uint32_t bytes_this_file = 0;
 
@@ -1355,16 +1401,17 @@ static void cmd_get(char *args) __z88dk_fastcall
 }
 
 // ============================================================================
-// QUICK CONTROL-CHANNEL PROBE
+// CONTROL-CHANNEL KEEPALIVE
 // ============================================================================
 
-static uint8_t quick_noop_check(uint16_t max_frames) __z88dk_fastcall
+static void ftp_keepalive(void)
 {
     uint16_t code;
 
-    if (connection_state < STATE_FTP_CONNECTED) return 0;
-    code = ftp_cmd_reply("NOOP", max_frames);
-    return code >= 200 && code < 300;
+    if (connection_state < STATE_FTP_CONNECTED ||
+        (uint16_t)(FRAME_CLOCK - ftp_last_command_frame) < FRAMES_KEEPALIVE) return;
+    code = ftp_cmd_reply("NOOP", 150);
+    if (code == FTP_LOST || code == 421) connection_lost();
 }
 
 // ============================================================================

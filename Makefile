@@ -8,6 +8,7 @@
 # ============================================================
 
 .DEFAULT_GOAL := all
+.DELETE_ON_ERROR:
 
 # ------------------------------------------------------------
 # Toolchain / target
@@ -250,7 +251,7 @@ $(TAP): $(C_SOURCES) $(ASM_SOURCES) include/bitstream.h include/bitstream_net.h 
 	@echo "UART mode: $(UART_DESC)"
 	@echo "Output:    $(TAP)"
 	@echo "Log:       $(LOG)"
-	$(call RUN_SPINNER,$(BUILD_CMD) 2>&1 | tee "$(LOG)",Compiling...,Build complete!,BUILD FAILED - see $(LOG))
+	$(call RUN_SPINNER,$(BUILD_CMD) >"$(LOG)" 2>&1; result=$$?; cat "$(LOG)"; exit $$result,Compiling...,Build complete!,BUILD FAILED - see $(LOG))
 	$(call HR)
 
 # ------------------------------------------------------------

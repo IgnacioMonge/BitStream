@@ -11,7 +11,7 @@ copy fixtures differ only in the argument-cleanup instructions required by ABI. 
 import argparse
 from pathlib import Path
 
-from test_transfer_cpu import CPU, ROOT, VARIANTS, word
+from test_transfer_cpu import CPU, ROOT, VARIANTS, word, cstr
 
 TABLE, OUTPUT, SLOT, BATCH = 0x4800, 0x5100, 12, 128
 STATE = 0x5010
@@ -284,11 +284,129 @@ invoke_isr:
           f'; fixture={cpu.cycles} T (fixed harness included)')
 
 
+def test_history(cpu):
+    sym = cpu.sym
+    assert not any(name.endswith('_cmd_copy') for name in sym), 'separate 80-byte command snapshot remains'
+    draft, command = b'unsent draft', b'open ftp.example'
+
+    def setup(mem):
+        mem[sym['_history']:sym['_history']+160] = bytes(160)
+        mem[sym['_history']:sym['_history']+4] = b'old\0'
+        for name, value in (('_hist_head', 1), ('_hist_count', 1), ('_hist_pos', 255),
+                            ('_line_len', len(draft)), ('_cursor_pos', len(draft)),
+                            ('_caps_lock_mode', 0), ('_cursor_shift_held', 0)):
+            mem[sym[name]] = value
+        mem[sym['_line_buffer']:sym['_line_buffer']+len(draft)+1] = draft+b'\0'
+
+    after = cpu.run('''    call _history_nav_up
+    ld hl, _line_buffer
+    ld de, 0x4800
+    ld bc, 80
+    ldir
+    call _history_nav_down
+''', setup=setup)
+    assert cstr(after, 0x4800) == b'old'
+    assert cstr(after, sym['_line_buffer']) == draft, 'DOWN lost the unsubmitted draft'
+    assert after[sym['_hist_pos']] == 255
+
+    # Execute the same shared-buffer copy as ENTER, then real input prompts.
+    # Only external keyboard/timing and unrelated command/UI dispatch are mocked.
+    for cancel in (False, True):
+        mocks = f'''mock_ret:
+    ret
+mock_zero:
+    ld hl, 0
+    ret
+mock_break:
+    ld hl, {int(cancel)}
+    ret
+mock_key:
+    ld hl, (0x5010)
+    ld a, (hl)
+    inc hl
+    ld (0x5010), hl
+    ld l, a
+    ld h, 0
+    ret
+mock_parse:
+    ld hl, keys
+    ld (0x5010), hl
+    ld hl, prompt
+    push hl
+    ld hl, 0x4800
+    push hl
+    ld hl, 19
+    push hl
+    ld hl, 0
+    push hl
+    call _prompt_input_zone
+    pop bc
+    pop bc
+    pop bc
+    pop bc
+    ld (0x5040), hl
+    ld hl, prompt
+    push hl
+    ld hl, 0x4820
+    push hl
+    ld hl, 31
+    push hl
+    ld hl, 1
+    push hl
+    call _prompt_input_zone
+    pop bc
+    pop bc
+    pop bc
+    pop bc
+    ld (0x5042), hl
+    ret
+prompt:
+    defb '>', 0
+keys:
+    defb "bob", 13, "pw", 13
+'''
+        patches = {name: 'mock_ret' for name in (
+            '_main_puts2', '_main_newline', '_set_input_busy',
+            '_check_connection_alive', '_wait_poll', '_net_poll', '_ui_flush_dirty')}
+        patches.update({name: 'mock_zero' for name in ('_key_scan', '_key_shift_held', '_input_ss_poll')})
+        patches.update({'_read_key': 'mock_key', '_key_break_down': 'mock_break', '_parse_command': 'mock_parse'})
+
+        def command_setup(mem):
+            setup(mem)
+            # Hardware frame delivery is outside this CPU fixture: remove only
+            # the prompt's inline EI/HALT wait, leaving its input loop intact.
+            lo, hi = sym['_prompt_input_zone'], sym['_print_char_line']
+            code = bytes(mem[lo:hi])
+            assert code.count(b'\xFB\x76') == 1, 'expected one prompt frame wait'
+            mem[lo:hi] = code.replace(b'\xFB\x76', b'\xF3\x00')
+            mem[sym['_line_buffer']:sym['_line_buffer']+len(command)+1] = command+b'\0'
+            mem[sym['_line_len']] = len(command)
+            mem[sym['_hist_pos']] = 0  # ENTER also works on a recalled command.
+            mem[0x4800:0x4840] = b'\xD5'*64
+
+        after = cpu.run(f'''    ld hl, _line_buffer
+    ld de, _temp_input
+    ld bc, {len(command)+1}
+    ldir
+    ld hl, _temp_input
+    call _run_command
+''', mocks, patches, command_setup)
+        assert cstr(after, sym['_temp_input']) == command, 'prompt destroyed command arguments'
+        assert cstr(after, sym['_history']+40) == command, 'command history changed'
+        assert after[sym['_hist_pos']] == 255 and after[sym['_line_len']] == 0
+        assert cstr(after, sym['_line_buffer']) == b''
+        for at, expected in ((0x4800, b'bob'), (0x4820, b'pw')):
+            assert cstr(after, at) == (b'' if cancel else expected), 'login prompt result'
+        assert (after[0x5040], after[0x5042]) == ((255, 255) if cancel else (3, 2))
+    print(f'PASS {cpu.variant}: shared command/draft buffer, UP/DOWN restoration, '
+          'recalled ENTER, real user/password prompts and BREAK; keyboard/frame wait/dispatch mocked')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build-dir', type=Path, default=ROOT / 'build')
     parser.add_argument('--variant', choices=VARIANTS, action='append')
-    parser.add_argument('--only', choices=('format', 'copy', 'crt', 'all'), default='all')
+    parser.add_argument('--only', choices=('format', 'copy', 'crt', 'history', 'all'), default='all')
     parser.add_argument('--copy-abi', choices=('callee', 'caller'), default='callee',
                         help='caller is only for measuring the frozen pre-change build')
     args = parser.parse_args()
@@ -300,6 +418,8 @@ def main():
             test_copy(cpu, args.copy_abi)
         if args.only in ('crt', 'all'):
             test_crt(cpu)
+        if args.only in ('history', 'all'):
+            test_history(cpu)
     print('ALL OPTIMIZATION CPU TESTS PASSED (mocked main; no full boot/hardware proof)')
 
 

@@ -48,5 +48,5 @@ static void     fs_remove(const char *name) __z88dk_fastcall;
 static uint8_t  fs_commit(const char *name) __z88dk_fastcall;  // persist (1 ok)
 #ifdef HW_UART
 static uint8_t  fs_open_read(const char *name) __z88dk_fastcall; // FS_BAD on error
-static uint16_t fs_read(uint8_t h, void *buf, uint16_t len);     // 0 = end/error
+static int16_t  fs_read(uint8_t h, void *buf, uint16_t len);     // 0 = end, -1 = error
 #endif

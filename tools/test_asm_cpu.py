@@ -35,7 +35,7 @@ GLOBALS = {
     '_rb_head': 0xB004, '_rb_tail': 0xB006, '_rx_pos': 0xB008,
     '_rx_overflow': 0xB009, '_rx_line': 0xB100, '_ring_buffer': 0xA000,
     '_caps_lock_mode': 0xB00C, '_cursor_shift_held': 0xB00D,
-    '_input_cache_char': 0xB200,
+    '_input_cache_char': 0xB200, '_file_buffer': 0xB400,
 }
 DRAIN_CALLS = 0xB00A
 RESULT = 0xB010            # harness scratch (SP, flags, counts)

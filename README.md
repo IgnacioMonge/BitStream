@@ -119,7 +119,11 @@ LS -f                 # Files only
 !SEARCH *.sna >48000  # Pattern + minimum size
 ```
 
-BitStream also preserves incoming UTF-8 bytes until the final ASCII conversion step, which improves listings for names containing accented or non-ASCII characters.
+BitStream folds names to ASCII before matching. Plain text matches anywhere in
+the name, ignoring case. A pattern containing `*` matches the whole name, and
+`*` stands for any number of characters. The display shortens long names after
+matching. If a LIST record exceeds 383 bytes including its metadata, BitStream
+skips the record and marks the listing incomplete.
 
 [![BitStream4](images/v130-list-dirs-thumb.png)](images/v130-list-dirs.png) [![BitStream5](images/v130-paged-list-thumb.png)](images/v130-paged-list.png) [![BitStream6](images/v130-help-thumb.png)](images/v130-help.png)
 

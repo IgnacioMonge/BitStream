@@ -200,17 +200,45 @@ static uint8_t check_wifi_connection(void)
     return found_ip ? 1 : 0;
 }
 
-static void esp_reset_modes(void)
+// Each command consumes its own terminal reply before the next one is sent.
+// ERROR is distinct from silence: old firmware lacks CIPRECVMODE.
+static uint8_t esp_mode_command(const char *cmd) __z88dk_fastcall
 {
-    uart_send_string(S_AT_MODES);
-    wait_frames(5);
+    uint16_t start;
+
     uart_flush_rx();
-    uart_send_string(S_AT_RECV);
-    wait_frames(5);
-    uart_flush_rx();
+    rb_head = rb_tail = 0;
+    rx_pos = rx_overflow = 0;
+    uart_send_string(cmd);
+    start = FRAME_CLOCK;
+    while ((uint16_t)(FRAME_CLOCK - start) < FRAMES_1S) {
+        if (uart_tx_failed || key_break_down()) return 0;
+        if (try_read_line()) {
+            if (strcmp(rx_line, S_OK) == 0) return 1;
+            if (strcmp(rx_line, S_ERROR) == 0) return 2;
+            if (strcmp(rx_line, "FAIL") == 0) return 0;
+        } else HALT();
+    }
+    return 0;
 }
 
-static void setup_ftp_mode(void)
+static uint8_t esp_reset_modes(void)
+{
+#ifdef DIVMMC_UART
+    // The one-byte RX latch needs ESP CTS during SD and screen pauses.
+    if (esp_mode_command("AT+UART_CUR=115200,8,1,0,2\r\n") != 1) {
+        fail("Cannot enable UART CTS");
+        return 0;
+    }
+#endif
+    if (esp_mode_command(S_AT_MODES) != 1 || !esp_mode_command(S_AT_RECV)) {
+        fail("Cannot set ESP modes");
+        return 0;
+    }
+    return 1;
+}
+
+static uint8_t setup_ftp_mode(void)
 {
     while (ay_uart_ready()) ay_uart_read();
 
@@ -218,12 +246,13 @@ static void setup_ftp_mode(void)
     wait_frames(10);
     uart_flush_rx();
 
-    esp_reset_modes();
+    if (!esp_reset_modes()) return 0;
 
     uart_send_string(S_AT_CIPMUX);
     wait_frames(10);
     uart_flush_rx();
     rb_head = rb_tail = 0;
+    return 1;
 }
 
 static void status_result(const char *msg, uint8_t attr)
@@ -243,7 +272,11 @@ static void full_initialization_sequence(void)
     main_print("Full initialization.");
 
     ay_uart_init();             // also clears the TX fail-stop latch
-    setup_ftp_mode();
+    if (!setup_ftp_mode()) {
+        connection_state = STATE_DISCONNECTED;
+        draw_status_bar();
+        return;
+    }
     uart_send_string("AT+CIPCLOSE=5\r\n");   // links left open by a failed session
     wait_frames(5);
     uart_flush_rx();
@@ -308,7 +341,11 @@ static void smart_init(void)
     wait_frames(5);
     uart_flush_rx();
 
-    esp_reset_modes();
+    if (!esp_reset_modes()) {
+        connection_state = STATE_DISCONNECTED;
+        draw_status_bar();
+        return;
+    }
 
     uart_send_string(S_AT_CIPMUX);
     wait_frames(5);
@@ -433,8 +470,8 @@ static void dm_ctrl_byte(uint8_t c) __z88dk_fastcall
         rx_overflow = 0;
         return;
     }
-    // A new line starts: an unread older line is dropped. The final line of
-    // a (multi-line) reply is always the last one, so it is never lost.
+    // AT-event waits may replace unread lines; normal polling stops at each
+    // complete control line until net_ctrl_line() consumes it.
     if (rx_pos == 0) ctrl_ready = 0;
     if (rx_pos < sizeof(rx_line) - 1) rx_line[rx_pos++] = (char)c;
     else rx_overflow = 1;
@@ -545,7 +582,7 @@ static uint8_t dm_refill(void)
 // in C also takes time. The UART is therefore drained again every 32 parsed
 // bytes and whenever the ring runs dry, so its FIFO never overflows (a lost
 // byte desynchronises the +IPD framing for the rest of the session).
-static void dm_process(void)
+static void dm_process(uint8_t stop_at_reply) __z88dk_fastcall
 {
     int16_t c;
     uint8_t n = 0;
@@ -560,6 +597,7 @@ static void dm_process(void)
             ctrl_ready = 0;
             return;
         }
+        if (stop_at_reply && ctrl_ready) return;
         if (dm_state == DM_DATA) {
             if (!dm_discard) return;
             c = rb_pop();
@@ -591,7 +629,7 @@ static void dm_process(void)
 static uint8_t esp_wait_ev(uint8_t mask, uint16_t frames)
 {
     while (frames--) {
-        dm_process();
+        dm_process(0);
         if (ev_flags & mask) return 1;
         if ((ev_flags & EV_ERROR) || uart_tx_failed) return 0;
         if (key_break_down()) return 0;
@@ -607,7 +645,7 @@ static uint8_t esp_wait_prompt(void)
 {
     uint8_t frames = 150;
     while (frames--) {
-        dm_process();
+        dm_process(0);
         if (ev_flags & EV_PROMPT) return 1;
         if ((ev_flags & EV_ERROR) || uart_tx_failed) return 0;
         HALT();
@@ -686,7 +724,7 @@ static void net_boot(void) { smart_init(); }
 
 static void net_reinit(void) { full_initialization_sequence(); }
 
-static void net_poll(void) { dm_process(); }
+static void net_poll(void) { dm_process(1); }
 
 static uint8_t net_ctrl_open(const char *host, uint16_t port)
 {
@@ -717,7 +755,7 @@ static uint8_t net_ctrl_send(const char *data, uint16_t len)
 
 static char *net_ctrl_line(void)
 {
-    dm_process();
+    dm_process(1);
     if (!ctrl_ready) return NULL;
     ctrl_ready = 0;
     return rx_line;
@@ -772,7 +810,7 @@ static int16_t net_data_read(uint8_t *dst, uint16_t max)
 {
     uint16_t n;
 
-    dm_process();
+    dm_process(1);
     if (uart_tx_failed) return 0;  // ftp_xfer_read reports transport loss, even after 226
     if (dm_state != DM_DATA || dm_discard) {
         return (ev_flags & EV_CLOSED1) ? NET_EOF : 0;

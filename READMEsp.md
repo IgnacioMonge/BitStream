@@ -114,7 +114,12 @@ LS -f                 # Solo archivos
 !SEARCH *.sna >48000  # Patron + tamano minimo
 ```
 
-BitStream tambien conserva los bytes UTF-8 entrantes hasta la conversion final a ASCII, lo que mejora los listados de nombres con acentos o caracteres no ASCII.
+BitStream convierte los nombres a ASCII antes de buscar. El texto sin comodines
+se busca en cualquier parte del nombre, sin distinguir mayúsculas y minúsculas.
+Un patrón con `*` se aplica al nombre entero, y `*` representa cero o más
+caracteres. Los nombres largos se acortan al mostrarlos. Si una línea de LIST
+supera los 383 bytes incluidos sus metadatos, BitStream la omite y señala que
+el listado está incompleto.
 
 [![BitStream4](images/v130-list-dirs-thumb.png)](images/v130-list-dirs.png) [![BitStream5](images/v130-paged-list-thumb.png)](images/v130-paged-list.png) [![BitStream6](images/v130-help-thumb.png)](images/v130-help.png)
 

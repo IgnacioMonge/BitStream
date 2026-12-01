@@ -12,6 +12,7 @@ SECTION code_user
 PUBLIC _str_to_upper
 PUBLIC _skip_ws
 PUBLIC _str_append
+PUBLIC _banner_unpack
 PUBLIC _char_append
 PUBLIC _u16_to_dec
 PUBLIC _clear_line
@@ -53,6 +54,7 @@ PUBLIC _put_char64_input_cached
 PUBLIC _draw_cursor_underline
 PUBLIC _plf_maxlen
 EXTERN _input_cache_char
+EXTERN _file_buffer
 EXTERN _caps_lock_mode
 EXTERN _cursor_shift_held
 EXTERN _current_attr
@@ -303,6 +305,39 @@ sa_done:
     ld (de), a      ; NUL terminator (A=0)
     ex de, hl       ; HL = pointer to NUL
     ret
+
+; Trusted generated logo stream: HL=source, output <=512 bytes in file_buffer.
+; Literals 1..127; matches 3..130, distance 1..255; zero ends the stream.
+; Fastcall: preserves IX/IY; scratch is idle at startup and during !CLS.
+_banner_unpack:
+    ld de, _file_buffer
+bu_token:
+    ld a, (hl)
+    inc hl
+    or a
+    ret z
+    jp m, bu_match
+    ld c, a
+    ld b, 0
+    ldir
+    jr bu_token
+bu_match:
+    and 127
+    add a, 3               ; <=130, so carry stays clear for SBC below
+    ld c, a
+    ld b, 0
+    ld a, (hl)
+    inc hl
+    push hl
+    ld l, a
+    ld h, 0
+    push de
+    ex de, hl
+    sbc hl, de
+    pop de
+    ldir                   ; forward copy intentionally permits overlap
+    pop hl
+    jr bu_token
 
 ; -----------------------------------------------------------------------------
 ; char* char_append(char *dst, char c) __z88dk_callee
